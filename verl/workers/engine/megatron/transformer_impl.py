@@ -1056,8 +1056,12 @@ class MegatronEngine(BaseEngine):
         adapter_only = base_sync_done and non_merge_lora_sync
         if non_merge_lora_sync:
             peft_config = build_peft_config_for_vllm(self.model_config.lora)
-        # when lora adapter only, we only load adapter weights when base sync is done, otherwise load all weights
-        load_megatron_model_to_gpu(self.module, load_grad=False, load_frozen_params=not adapter_only)
+        # When LoRA adapter only, load adapter weights after the base sync; otherwise load all weights.
+        # A resident actor is already on device. Besides walking every parameter,
+        # load_megatron_model_to_gpu() performs a full Python GC and allocator cache
+        # flush, so calling it in that case adds weight-sync latency without moving tensors.
+        if self.is_param_offload_enabled:
+            load_megatron_model_to_gpu(self.module, load_grad=False, load_frozen_params=not adapter_only)
         if adapter_only:
             export_kwargs = {}
             if (

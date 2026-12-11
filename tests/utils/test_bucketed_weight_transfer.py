@@ -98,6 +98,25 @@ class _BucketReplyFails:
         return self.socket.recv(*args)
 
 
+def test_cuda_graph_sender_rejects_shared_memory():
+    from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightSender
+
+    with pytest.raises(ValueError, match="does not support shared-memory"):
+        BucketedWeightSender(
+            zmq_handle="ipc:///tmp/test-bwt-unused.sock",
+            bucket_size_mb=1,
+            use_shm=True,
+            enable_cuda_graph=True,
+        )
+
+
+def test_checkpoint_engine_cuda_graph_config_is_opt_in():
+    from verl.workers.config import CheckpointEngineConfig
+
+    assert CheckpointEngineConfig().enable_weight_sync_cuda_graph is False
+    assert CheckpointEngineConfig(enable_weight_sync_cuda_graph=True).enable_weight_sync_cuda_graph is True
+
+
 def test_sender_accepts_strided_tensor(monkeypatch):
     from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 

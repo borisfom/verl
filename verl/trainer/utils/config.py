@@ -22,6 +22,16 @@ from verl.utils.misc.config import omega_conf_to_dataclass
 __all__ = ["validate_config"]
 
 
+def _validate_weight_sync_cuda_graph(actor_config: Any, checkpoint_engine_config: Any) -> None:
+    """Reject address-unstable trainer parameters before CUDA graph capture."""
+    if checkpoint_engine_config.get("enable_weight_sync_cuda_graph", False) and actor_config.engine.param_offload:
+        raise ValueError(
+            "actor parameter offload is incompatible with enable_weight_sync_cuda_graph: "
+            "offload can reallocate CUDA parameter storage, while the captured weight-export graph "
+            "requires stable source addresses"
+        )
+
+
 def _validate_vllm_lora_rank(lora_rank: int) -> None:
     assert lora_rank > 0, f"lora_rank must be greater than 0, get {lora_rank}"
     try:
@@ -167,6 +177,7 @@ def validate_config(
     # Actor validation done in ActorConfig.__post_init__ and validate()
     actor_config = omega_conf_to_dataclass(config.actor_rollout_ref.actor)
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
+    _validate_weight_sync_cuda_graph(actor_config, config.actor_rollout_ref.rollout.checkpoint_engine)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
 

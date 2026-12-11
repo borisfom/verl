@@ -140,6 +140,9 @@ class CheckpointEngineConfig(BaseConfig):
     backend: Optional[str] = "naive"
     # Bucket size in MB to transfer multiple weights at one time
     update_weights_bucket_megabytes: int = 2048
+    # Capture and replay CUDA IPC weight export, collectives, and bucket packing.
+    # Requires stable resident trainer parameters; unsupported with parameter offload or shared-memory transfer.
+    enable_weight_sync_cuda_graph: bool = False
     # Additional keyword arguments for checkpoint engine
     engine_kwargs: dict = field(default_factory=dict)
     # If set, this Python module is imported on every worker process before the

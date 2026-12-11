@@ -19,8 +19,9 @@ Not recommended depending on vllm for this file.
 
 import logging
 import os
+from dataclasses import dataclass, field
 from multiprocessing import shared_memory
-from typing import Callable, TypedDict
+from typing import Any, Callable, TypedDict
 
 import torch
 import zmq
@@ -32,12 +33,33 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+@dataclass
+class _CapturedBucket:
+    metadata: dict[str, "TensorMetadata"]
+    graph: Any | None
+
+
+@dataclass
+class _WeightExportGraphCache:
+    """CUDA graph state shared by successive senders for one rollout replica."""
+
+    state: str = "discover"
+    buffer: torch.Tensor | None = None
+    bucket_specs: list[dict[str, "TensorMetadata"]] = field(default_factory=list)
+    captured_buckets: list[_CapturedBucket] = field(default_factory=list)
+    capture_stream: Any = None
+    pool: Any = None
+
+
+_WEIGHT_EXPORT_GRAPH_CACHES: dict[tuple[str, int, int], _WeightExportGraphCache] = {}
+
+
 class TensorMetadata(TypedDict):
     name: str
     shape: torch.Size
     dtype: torch.dtype
     offset: int
-    handle: tuple
+    handle: tuple | None
 
 
 # copy from https://github.com/vllm-project/vllm/blob/main/examples/offline_inference/rlhf_utils.py
@@ -88,6 +110,7 @@ class BucketedWeightSender:
         zmq_handle: str,
         bucket_size_mb: int = 512,
         use_shm: bool = False,
+        enable_cuda_graph: bool = False,
     ):
         self.zmq_handle = zmq_handle
         self.bucket_size_mb = bucket_size_mb
@@ -100,6 +123,19 @@ class BucketedWeightSender:
         self.shm = None
         self._reply_pending = False
         self._sent_last = False
+        self.graph_cache = None
+        if enable_cuda_graph:
+            if use_shm:
+                raise ValueError("CUDA graph weight sync does not support shared-memory transfer")
+            if not torch.cuda.is_available():
+                raise RuntimeError("CUDA graph weight sync requires a CUDA device")
+            cache_key = (zmq_handle, self.bucket_size, get_device_id())
+            self.graph_cache = _WEIGHT_EXPORT_GRAPH_CACHES.setdefault(cache_key, _WeightExportGraphCache())
+
+    @property
+    def cuda_graph_state(self) -> str:
+        """Return the active weight-export path for logging and profiling."""
+        return self.graph_cache.state if self.graph_cache is not None else "disabled"
 
     async def async_send_weights(self, weights):
         """
@@ -115,6 +151,13 @@ class BucketedWeightSender:
         try:
             self._init_socket()
             self._init_buffer()
+
+            if self.graph_cache is not None and self.graph_cache.state == "capture":
+                await self._capture_and_send(weights)
+                return
+            if self.graph_cache is not None and self.graph_cache.state == "replay":
+                await self._replay_and_send()
+                return
 
             # send bucket weights
             offset = 0
@@ -183,6 +226,138 @@ class BucketedWeightSender:
         finally:
             self._cleanup()
 
+    async def _eager_send(self, weights, record_plan: bool = False):
+        """Execute the existing streaming path and optionally record its static bucket plan."""
+        from verl.workers.rollout.utils import ensure_async_iterator
+
+        if record_plan:
+            self.graph_cache.bucket_specs.clear()
+
+        offset = 0
+        bucket_meta: dict[str, TensorMetadata] = {}
+        async for name, weight in ensure_async_iterator(weights):
+            alignment = weight.element_size()
+            offset = (offset + alignment - 1) // alignment * alignment
+
+            if offset + weight.nbytes > self.bucket_size and bucket_meta:
+                await self._send_bucket(bucket_meta, is_last=False, record_plan=record_plan)
+                bucket_meta = {}
+                offset = 0
+
+            if offset + weight.nbytes > self.bucket_size:
+                if record_plan:
+                    raise RuntimeError(
+                        "CUDA graph weight sync does not support a tensor larger than the transfer bucket: "
+                        f"{name} ({weight.nbytes} > {self.bucket_size} bytes)"
+                    )
+                assert not self.use_shm, (
+                    f"Weight {name}({weight.shape}, {weight.dtype}) is too large to fit in the bucket."
+                    f"Please increase rollout.update_weights_bucket_megabytes({self.bucket_size_mb} MB)."
+                )
+                self._direct_send_large_weight(name, weight)
+                continue
+
+            bucket_meta[name] = {
+                "name": name,
+                "shape": weight.shape,
+                "dtype": weight.dtype,
+                "offset": offset,
+                "handle": None,
+            }
+            self._copy_to_buffer(weight, offset)
+            offset += weight.nbytes
+
+        await self._send_bucket(bucket_meta, is_last=True, record_plan=record_plan)
+
+    def _copy_to_buffer(self, weight: torch.Tensor, offset: int) -> None:
+        self.buffer[offset : offset + weight.nbytes].view(dtype=weight.dtype).view(weight.shape).copy_(
+            weight, non_blocking=True
+        )
+
+    async def _send_bucket(
+        self, bucket_meta: dict[str, TensorMetadata], *, is_last: bool, record_plan: bool = False
+    ) -> None:
+        get_torch_device().synchronize()
+        if record_plan:
+            self.graph_cache.bucket_specs.append({name: dict(meta) for name, meta in bucket_meta.items()})
+        self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": is_last})
+        self.socket.recv()
+
+    @staticmethod
+    def _validate_captured_weight(name: str, weight: torch.Tensor, expected: TensorMetadata) -> None:
+        if name != expected["name"] or weight.shape != expected["shape"] or weight.dtype != expected["dtype"]:
+            raise RuntimeError(
+                "Weight export manifest changed between CUDA graph discovery and capture: "
+                f"expected {expected['name']} {expected['shape']} {expected['dtype']}, "
+                f"got {name} {weight.shape} {weight.dtype}"
+            )
+
+    async def _capture_and_send(self, weights) -> None:
+        """Capture lazy conversion, collectives, and staging-buffer copies per bucket."""
+        if hasattr(weights, "__aiter__"):
+            raise RuntimeError("CUDA graph weight sync currently requires a synchronous weight iterator")
+
+        cache = self.graph_cache
+        iterator = iter(weights)
+        cache.captured_buckets.clear()
+        cache.capture_stream = torch.cuda.Stream()
+        cache.pool = torch.cuda.graph_pool_handle()
+
+        get_torch_device().synchronize()
+        cache.capture_stream.wait_stream(torch.cuda.current_stream())
+
+        for bucket_index, metadata in enumerate(cache.bucket_specs):
+            graph = None
+            if metadata:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.stream(cache.capture_stream):
+                    # MBridge creates static Q/K/V gather indices without an
+                    # explicit device. Allocate them in the capture pool rather
+                    # than triggering capture-unsafe pageable CPU transfers.
+                    with torch.device(self.buffer.device):
+                        with torch.cuda.graph(graph, pool=cache.pool, stream=cache.capture_stream):
+                            for expected in metadata.values():
+                                try:
+                                    name, weight = next(iterator)
+                                except StopIteration as exc:
+                                    raise RuntimeError(
+                                        "Weight export ended before the recorded CUDA graph manifest"
+                                    ) from exc
+                                self._validate_captured_weight(name, weight, expected)
+                                self._copy_to_buffer(weight, expected["offset"])
+
+                    # Capture itself does not execute the bucket. Replay it once
+                    # so the capture step sends the current parameter values.
+                    graph.replay()
+                cache.capture_stream.synchronize()
+
+            is_last = bucket_index == len(cache.bucket_specs) - 1
+            self.socket.send_pyobj({"bucket_meta": metadata, "is_last": is_last})
+            self.socket.recv()
+            cache.captured_buckets.append(_CapturedBucket(metadata=metadata, graph=graph))
+
+        try:
+            next(iterator)
+        except StopIteration:
+            pass
+        else:
+            raise RuntimeError("Weight export produced more tensors than the recorded CUDA graph manifest")
+
+        cache.state = "replay"
+        logger.info("CUDA graph weight export captured: %d buckets", len(cache.captured_buckets))
+
+    async def _replay_and_send(self) -> None:
+        """Replay captured conversion/collective/packing buckets without Python iteration."""
+        cache = self.graph_cache
+        for bucket_index, bucket in enumerate(cache.captured_buckets):
+            if bucket.graph is not None:
+                with torch.cuda.stream(cache.capture_stream):
+                    bucket.graph.replay()
+                cache.capture_stream.synchronize()
+            is_last = bucket_index == len(cache.captured_buckets) - 1
+            self.socket.send_pyobj({"bucket_meta": bucket.metadata, "is_last": is_last})
+            self.socket.recv()
+
     def _init_socket(self):
         """Initialize ZMQ REQ socket and bind."""
         if self.zmq_handle.startswith("ipc://"):
@@ -198,7 +373,14 @@ class BucketedWeightSender:
         """build communication buffer"""
         buffer, shm = None, None
         if not self.use_shm:
-            buffer = torch.empty(self.bucket_size, dtype=torch.uint8, device=f"{get_device_name()}:{get_device_id()}")
+            if self.graph_cache is not None and self.graph_cache.buffer is not None:
+                buffer = self.graph_cache.buffer
+            else:
+                buffer = torch.empty(
+                    self.bucket_size, dtype=torch.uint8, device=f"{get_device_name()}:{get_device_id()}"
+                )
+                if self.graph_cache is not None:
+                    self.graph_cache.buffer = buffer
             comm_metadata = reduce_tensor(buffer)
         else:
             import uuid
@@ -234,8 +416,12 @@ class BucketedWeightSender:
                 os.remove(ipc_path)
             except OSError:
                 pass
-        del self.buffer
-        self.buffer = None
+        if self.graph_cache is None:
+            del self.buffer
+            self.buffer = None
+        else:
+            # Graph nodes embed this address, so retain the staging buffer.
+            self.buffer = None
         if self.shm is not None:
             self.shm.close()
             self.shm.unlink()

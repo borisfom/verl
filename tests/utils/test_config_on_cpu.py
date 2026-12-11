@@ -14,11 +14,14 @@
 
 import unittest
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
+import pytest
 from omegaconf import OmegaConf
 
 from verl.base_config import BaseConfig
 from verl.utils import omega_conf_to_dataclass
+from verl.trainer.utils.config import _validate_weight_sync_cuda_graph
 
 
 @dataclass
@@ -92,6 +95,24 @@ class TestPrintCfgCommand(unittest.TestCase):
         self.assertIn("critic", result.stdout)
         self.assertIn("profiler", result.stdout)
 
+
+def test_weight_sync_cuda_graph_rejects_actor_parameter_offload():
+    actor_config = SimpleNamespace(engine=SimpleNamespace(param_offload=True))
+    checkpoint_engine_config = {"enable_weight_sync_cuda_graph": True}
+
+    with pytest.raises(ValueError, match="parameter offload is incompatible"):
+        _validate_weight_sync_cuda_graph(actor_config, checkpoint_engine_config)
+
+
+@pytest.mark.parametrize(
+    ("param_offload", "enable_cuda_graph"),
+    [(False, True), (True, False), (False, False)],
+)
+def test_weight_sync_cuda_graph_accepts_address_stable_configs(param_offload, enable_cuda_graph):
+    actor_config = SimpleNamespace(engine=SimpleNamespace(param_offload=param_offload))
+    checkpoint_engine_config = {"enable_weight_sync_cuda_graph": enable_cuda_graph}
+
+    _validate_weight_sync_cuda_graph(actor_config, checkpoint_engine_config)
 
 if __name__ == "__main__":
     unittest.main()
