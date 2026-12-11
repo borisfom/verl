@@ -15,6 +15,8 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from verl.checkpoint_engine.base import CheckpointEngineWorker
 from verl.workers.engine_workers import ActorRolloutRefWorker
 
@@ -22,11 +24,15 @@ from verl.workers.engine_workers import ActorRolloutRefWorker
 class _FakeTrainerEngine:
     def __init__(self, events=None):
         self.weights = [("w", object())]
+        self.nccl_m2n_weights = [("nccl_m2n_w", object())]
         self.events = events
         self.is_param_offload_enabled = True
 
     def get_per_tensor_param(self):
         return iter(self.weights), None
+
+    def get_per_tensor_param_nccl_m2n(self):
+        return iter(self.nccl_m2n_weights), None
 
     def to(self, device, *, model, optimizer, grad):
         assert (device, model, optimizer, grad) == ("cpu", True, False, False)
@@ -39,9 +45,11 @@ class _FakeCheckpointEngine:
         self.sent_global_steps = None
         self.received_global_steps = None
         self.sent_weights = None
+        self.send_count = 0
         self.events = events
 
     async def send_weights(self, weights, global_steps=None):
+        self.send_count += 1
         self.sent_global_steps = global_steps
         self.sent_weights = list(weights)
         if self.events is not None:
@@ -66,13 +74,20 @@ class _FakeServerAdapter:
         self.weights = [item async for item in weights]
 
 
-def test_actor_worker_passes_global_steps_to_checkpoint_engine_send():
+@pytest.mark.parametrize(
+    ("backend", "weights_attr"),
+    [
+        ("modelexpress", "weights"),
+        ("nccl_m2n", "nccl_m2n_weights"),
+    ],
+)
+def test_actor_worker_sends_checkpoint_weights_once(backend, weights_attr):
     events = []
     checkpoint_engine = _FakeCheckpointEngine(events)
     worker = ActorRolloutRefWorker.__new__(ActorRolloutRefWorker)
     worker.config = SimpleNamespace(
         rollout=SimpleNamespace(
-            checkpoint_engine=SimpleNamespace(backend="modelexpress"),
+            checkpoint_engine=SimpleNamespace(backend=backend),
         ),
     )
     worker.actor = SimpleNamespace(engine=_FakeTrainerEngine(events))
@@ -87,7 +102,8 @@ def test_actor_worker_passes_global_steps_to_checkpoint_engine_send():
     )
 
     assert checkpoint_engine.sent_global_steps == 17
-    assert checkpoint_engine.sent_weights == worker.actor.engine.weights
+    assert checkpoint_engine.sent_weights == getattr(worker.actor.engine, weights_attr)
+    assert checkpoint_engine.send_count == 1
     assert events == ["send_weights_complete", "offload"]
 
 

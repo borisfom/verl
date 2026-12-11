@@ -925,6 +925,13 @@ class FSDPEngine(BaseEngine):
 
         return _gen(), None
 
+    def get_per_tensor_param_nccl_m2n(self, **kwargs):
+        """Yield raw FSDP shards in the NCCL M2N transport contract."""
+
+        if self._is_lora or self._qat_enabled:
+            raise NotImplementedError("FSDP NCCL M2N export does not support LoRA or QAT")
+        return self.get_per_tensor_param_shard(**kwargs)
+
     def _hf_delta_entry(self, name, spec, place, lidx, lval):
         """Per-param HF delta entry builder: this engine handles DTensor identity
         params only (weight name == HF name, coordinates translate). EP/converter

@@ -164,6 +164,10 @@ def _load_vllm_rollout_utils():
 
     fake_bucketed_transfer = types.ModuleType("verl.workers.rollout.vllm.utils.bucketed_weight_transfer")
     fake_bucketed_transfer.BucketedWeightReceiver = None
+    fake_bucketed_transfer.BucketedWeightSender = None
+
+    fake_nccl_m2n_loader = types.ModuleType("verl.workers.rollout.vllm.utils.nccl_m2n_weight_loader")
+    fake_nccl_m2n_loader.use_local_tp_weight_loaders = lambda models: contextlib.nullcontext()
 
     # NOTE: deliberately do NOT stub verl.plugin.platform. It is lightweight and
     # imports fine on CPU. verl.utils.distributed.device binds `get_platform` at import time, so
@@ -206,6 +210,7 @@ def _load_vllm_rollout_utils():
         "verl.workers.rollout.vllm.patch.rocm_patch": fake_rocm_patch,
         "verl.workers.rollout.vllm.utils": fake_vllm_rollout_utils_pkg,
         "verl.workers.rollout.vllm.utils.bucketed_weight_transfer": fake_bucketed_transfer,
+        "verl.workers.rollout.vllm.utils.nccl_m2n_weight_loader": fake_nccl_m2n_loader,
         "verl.workers.rollout.vllm.utils.weight_update_utils": _weight_update_utils,
     }
 

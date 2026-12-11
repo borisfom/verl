@@ -328,8 +328,19 @@ class vLLMColocateWorkerExtension:
         peft_config: dict = None,
         base_sync_done=False,
         use_shm: bool = False,
+        weights_are_tp_sharded: bool = False,
     ):
-        """Update the weights of the rollout model."""
+        """Receive IPC buckets and update the rollout model.
+
+        Args:
+            peft_config: Optional LoRA configuration accompanying adapter tensors.
+            base_sync_done: Whether the base-model synchronization for an adapter
+                update has already completed.
+            use_shm: Use host shared memory instead of CUDA IPC for bucket transport.
+            weights_are_tp_sharded: Treat parameter tensors as already local to
+                this vLLM worker's TP rank. Quantized base-model updates require
+                rollout TP1, where every received tensor is complete.
+        """
         if self.device is None:
             # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
             # fall back to the worker's local rank on the current accelerator.
@@ -343,10 +354,20 @@ class vLLMColocateWorkerExtension:
             for model in self._iter_all_models():
                 restore_moe_expert_maps(model)
 
+        if weights_are_tp_sharded:
+            if peft_config and base_sync_done:
+                raise NotImplementedError("TP-local NCCL M2N loading does not support LoRA")
+            if (
+                is_quantized_model(self.model_runner.vllm_config)
+                and self.model_runner.vllm_config.parallel_config.tensor_parallel_size != 1
+            ):
+                raise NotImplementedError("quantized NCCL M2N loading requires rollout TP1")
+
         vllm_config = self.model_runner.vllm_config
         quant_config = getattr(vllm_config, "quant_config", None)
         # Ascend registers its own CT config class under the same vLLM method name.
         is_ascend_ct = is_npu_available and quant_config is not None and quant_config.get_name() == "compressed-tensors"
+
         reload_context = nullcontext()
         if peft_config and base_sync_done:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
@@ -420,6 +441,7 @@ class vLLMColocateWorkerExtension:
                 weights,
                 peft_config=peft_config,
                 base_sync_done=base_sync_done,
+                weights_are_tp_sharded=weights_are_tp_sharded,
             )
 
         # Bucketed base-weight sync calls load_weights() once per partial bucket, so
@@ -477,7 +499,19 @@ class vLLMColocateWorkerExtension:
         weights: list[tuple[str, torch.Tensor]],
         peft_config: dict,
         base_sync_done: bool,
+        weights_are_tp_sharded: bool = False,
     ):
+        """Apply one received bucket according to its model and sharding format.
+
+        Args:
+            weights: Named parameter and buffer tensors from the IPC receiver.
+            peft_config: Optional LoRA configuration for adapter updates.
+            base_sync_done: Whether an adapter update may assume base weights are
+                already synchronized.
+            weights_are_tp_sharded: Whether parameter tensors are already sliced
+                for the current vLLM TP rank.
+        """
+
         if peft_config and base_sync_done:
             # The caller already copied these out of the receiver's reused IPC bucket buffer (#6454).
             weights = dict(weights)
@@ -498,14 +532,18 @@ class vLLMColocateWorkerExtension:
 
                 param_updates = rank_local_bake.apply(self.model_runner.model, plan, param_updates)
             if param_updates:
-                for model in self._iter_all_models():
-                    model_updates = drop_tied_alias_updates(model, param_updates)
-                    if peft_config is None:
-                        model.load_weights(model_updates)
-                    else:
-                        names = {n for n, _ in model.named_parameters(remove_duplicate=False)}
-                        names.update(n for n, _ in model.named_buffers())
-                        model.load_weights((resolve_weight_name(model, n, names), t) for n, t in model_updates)
+                models = list(self._iter_all_models())
+                # TP-local tensors must not be sliced again by vLLM's normal loaders.
+                load_context = use_local_tp_weight_loaders(iter(models)) if weights_are_tp_sharded else nullcontext()
+                with load_context:
+                    for model in models:
+                        model_updates = drop_tied_alias_updates(model, param_updates)
+                        if peft_config is None:
+                            model.load_weights(model_updates)
+                        else:
+                            names = {n for n, _ in model.named_parameters(remove_duplicate=False)}
+                            names.update(n for n, _ in model.named_buffers())
+                            model.load_weights((resolve_weight_name(model, n, names), t) for n, t in model_updates)
             loaded_buffers = self._apply_buffer_updates_all_models(buffer_updates, named_buffers)
             logger.info(f"vLLM load weights, loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}")
 
