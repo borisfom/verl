@@ -19,6 +19,8 @@ torchrun --nproc-per-node=4 --standalone tests/special_distributed/test_tensor_d
 torchrun --nproc-per-node=4 --standalone tests/special_distributed/test_torch_functional.py
 torchrun --nproc-per-node=4 --standalone -m pytest -svv \
     tests/special_distributed/test_megatron_dynamic_cp_features.py
+# Megatron MoE A2A overlap (combined 1F1B schedule plan) parity; spawns its own 2 ranks.
+pytest -svv tests/special_distributed/test_megatron_moe_a2a_overlap.py
 # Regression for verl#5995 (FSDP2 + CPUOffloadPolicy state_dict crash). Only
 # needs 2 ranks to exercise CPUOffloadPolicy sharding.
 torchrun --nproc-per-node=2 --standalone tests/special_distributed/test_fsdp2_cpu_offload_state_dict.py

@@ -1309,7 +1309,12 @@ class MegatronEngineWithLMHead(MegatronEngine):
         return ret
 
     def forward_step(
-        self, batch_iter: Iterator[TensorDict], model, logits_processor_func, postprocess_micro_batch_func
+        self,
+        batch_iter: Iterator[TensorDict],
+        model,
+        logits_processor_func,
+        postprocess_micro_batch_func,
+        return_schedule_plan: bool = False,
     ):
         batch: TensorDict = next(batch_iter)
 
@@ -1334,6 +1339,22 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 "calculate_sum_pi_squared=True is not supported with use_fused_kernels=True: "
                 "fused kernels do not materialize the full logits tensor needed for Σπ²."
             )
+        if return_schedule_plan:
+            # Megatron asks for a schedule plan (overlap_moe_expert_parallel_comm, training only).
+            # The plan returns only the fused log-probs.
+            unsupported = {
+                "use_fused_kernels=False": not use_fused_kernels,
+                "entropy (calculate_entropy or entropy_coeff != 0)": calculate_entropy,
+                "distillation": distillation_use_topk or distillation_only,
+                "score_centering": score_centering,
+                "multimodal models": hasattr(self.model_config.hf_config, "vision_config"),
+                "router replay": self.enable_routing_replay,
+                "pipeline_model_parallel_size > 1": self.engine_config.pipeline_model_parallel_size != 1,
+                "dynamic_context_parallel": self.engine_config.dynamic_context_parallel,
+            }
+            enabled = [name for name, is_enabled in unsupported.items() if is_enabled]
+            if enabled:
+                raise NotImplementedError(f"overlap_moe_expert_parallel_comm does not support: {', '.join(enabled)}")
         pad_mode = tu.get_non_tensor_data(batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         temperature = batch["temperature"]
         model_inputs = self.prepare_model_inputs(batch)
@@ -1436,7 +1457,12 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 topk_labels=topk_labels,
                 auxiliary_logits_processor=auxiliary_logits_processor,
                 distillation_only=distillation_only,
+                return_schedule_plan=return_schedule_plan,
             )
+            if return_schedule_plan:
+                plan, unpack_log_probs = output
+                postprocess = partial(postprocess_micro_batch_func, data=batch, local_cp_size=local_cp_size)
+                return plan, lambda log_probs: postprocess({"log_probs": unpack_log_probs(log_probs)})
         else:
             if not isinstance(temperature, torch.Tensor):
                 temperature = torch.tensor([temperature] * input_ids.shape[0], device=input_ids.device)
@@ -1585,7 +1611,11 @@ class MegatronEngineWithLMHead(MegatronEngine):
 @EngineRegistry.register(model_type="value_model", backend="megatron")
 class MegatronEngineWithValueHead(MegatronEngineWithLMHead):
     # for value head
-    def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
+    def forward_step(
+        self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func, return_schedule_plan=False
+    ):
+        if return_schedule_plan:
+            raise NotImplementedError("overlap_moe_expert_parallel_comm does not support value models")
         batch: TensorDict = next(batch_iter)
         batch = batch.to(get_device_id())
         model_inputs = self.prepare_model_inputs(batch)
