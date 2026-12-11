@@ -127,7 +127,7 @@ class BucketedWeightSender:
         if enable_cuda_graph:
             if use_shm:
                 raise ValueError("CUDA graph weight sync does not support shared-memory transfer")
-            if not torch.cuda.is_available():
+            if not get_torch_device().is_available():
                 raise RuntimeError("CUDA graph weight sync requires a CUDA device")
             cache_key = (zmq_handle, self.bucket_size, get_device_id())
             self.graph_cache = _WEIGHT_EXPORT_GRAPH_CACHES.setdefault(cache_key, _WeightExportGraphCache())
@@ -300,22 +300,22 @@ class BucketedWeightSender:
         cache = self.graph_cache
         iterator = iter(weights)
         cache.captured_buckets.clear()
-        cache.capture_stream = torch.cuda.Stream()
-        cache.pool = torch.cuda.graph_pool_handle()
+        cache.capture_stream = get_torch_device().Stream()
+        cache.pool = get_torch_device().graph_pool_handle()
 
         get_torch_device().synchronize()
-        cache.capture_stream.wait_stream(torch.cuda.current_stream())
+        cache.capture_stream.wait_stream(get_torch_device().current_stream())
 
         for bucket_index, metadata in enumerate(cache.bucket_specs):
             graph = None
             if metadata:
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.stream(cache.capture_stream):
+                graph = get_torch_device().CUDAGraph()
+                with get_torch_device().stream(cache.capture_stream):
                     # MBridge creates static Q/K/V gather indices without an
                     # explicit device. Allocate them in the capture pool rather
                     # than triggering capture-unsafe pageable CPU transfers.
                     with torch.device(self.buffer.device):
-                        with torch.cuda.graph(graph, pool=cache.pool, stream=cache.capture_stream):
+                        with get_torch_device().graph(graph, pool=cache.pool, stream=cache.capture_stream):
                             for expected in metadata.values():
                                 try:
                                     name, weight = next(iterator)
@@ -351,7 +351,7 @@ class BucketedWeightSender:
         cache = self.graph_cache
         for bucket_index, bucket in enumerate(cache.captured_buckets):
             if bucket.graph is not None:
-                with torch.cuda.stream(cache.capture_stream):
+                with get_torch_device().stream(cache.capture_stream):
                     bucket.graph.replay()
                 cache.capture_stream.synchronize()
             is_last = bucket_index == len(cache.captured_buckets) - 1
