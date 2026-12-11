@@ -430,8 +430,7 @@ def _patch_te_grouped_weight_fake_quant() -> None:
             else:
                 grouped = isinstance(quantizers, GroupedQuantizer)
                 quantized_weights = tuple(
-                    (quantizers[gemm_idx] if grouped else quantizers)(weight)
-                    for gemm_idx, weight in enumerate(weights)
+                    (quantizers[gemm_idx] if grouped else quantizers)(weight) for gemm_idx, weight in enumerate(weights)
                 )
             for gemm_idx, quantized_weight in enumerate(quantized_weights):
                 new_args[weights_start + gemm_idx] = quantized_weight
