@@ -29,8 +29,9 @@ import pytest
 
 
 def test_abort_all_requests_propagates_pause_failure():
-    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
     from types import SimpleNamespace
+
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
     async def fail_pause_generation(**_kwargs):
         raise RuntimeError("pause failed")
