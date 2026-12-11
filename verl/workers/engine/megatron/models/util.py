@@ -297,7 +297,8 @@ def preprocess_thd_engine(
         extra_packed_args["cp_partition_mode"] = cp_layout
     cp_layout_factor = 2 if cp_layout == "zigzag" and cp_size > 1 else 1
     align_size = tp_size * cp_size * cp_layout_factor
-    seqlens_in_batch = input_ids.offsets().diff()
+    input_offsets = input_ids.offsets()
+    seqlens_in_batch = input_offsets.diff()
 
     if quant_align_size is not None:
         per_seq_align, total_align = _compute_quant_thd_align_size(align_size, quant_align_size)
@@ -344,6 +345,12 @@ def preprocess_thd_engine(
     seqlens_in_batch_padded_cpu: list[int] = seqlens_in_batch_padded.tolist()  # lengths after padding
     cu_seqlens_padded_cpu: list[int] = cu_seqlens_padded.tolist()  # start positions (after padding)
 
+    # Compute flat source ranges once from the sequence lengths.
+    input_values = input_ids.values()
+    input_offsets_cpu = [0]
+    for seqlen in seqlens_in_batch_cpu:
+        input_offsets_cpu.append(input_offsets_cpu[-1] + seqlen)
+
     # Pure Python int calculation to avoid further synchronization
     max_seqlen_in_batch = max(seqlens_in_batch_padded_cpu)
 
@@ -357,7 +364,32 @@ def preprocess_thd_engine(
             saved_position_roll_dict = {}
         local_global_start = shape[0] * cp_rank
         local_global_end = local_global_start + shape[0]
-        for i in range(batch_size):
+        # Pack all CP=1 rows with vectorized flat-index operations.
+        # The contiguous layout shifts labels (need_roll) inside the per-sequence loop below, and
+        # the roll after the loop is zigzag-only, so contiguous labels must take the loop.
+        vectorized_pack = cp_size <= 1 and not (need_roll and cp_layout == "contiguous")
+        if vectorized_pack:
+            total_valid_rows = input_offsets_cpu[-1]
+            if total_valid_rows > 0:
+                flat_indices = torch.arange(total_valid_rows, dtype=torch.long, device=input_ids.device)
+                valid_starts = input_offsets[:-1]
+                padded_starts = cu_seqlens_padded[:-1].to(dtype=torch.long)
+                repeats = seqlens_in_batch.to(dtype=torch.long)
+                padding_per_row = torch.repeat_interleave(
+                    padded_starts - valid_starts,
+                    repeats,
+                    output_size=total_valid_rows,
+                )
+                destination_indices = flat_indices + padding_per_row
+                input_ids_rmpad.index_copy_(0, destination_indices, input_values)
+                valid_start_per_row = torch.repeat_interleave(
+                    valid_starts,
+                    repeats,
+                    output_size=total_valid_rows,
+                )
+                position_ids_rmpad.index_copy_(0, destination_indices, flat_indices - valid_start_per_row)
+        sequence_indices = () if vectorized_pack else range(batch_size)
+        for i in sequence_indices:
             # Use Python int, so no GPU→CPU sync in the loop
             if cp_layout == "contiguous":
                 seq_global_start = cu_seqlens_padded_cpu[i]
@@ -371,7 +403,7 @@ def preprocess_thd_engine(
                 source_end = copy_global_end - seq_global_start
                 destination_start = copy_global_start - local_global_start
                 destination_end = copy_global_end - local_global_start
-                d = input_ids[i]
+                d = input_values[input_offsets_cpu[i] : input_offsets_cpu[i + 1]]
                 if need_roll:
                     source_indices = torch.arange(source_start, source_end, device=d.device)
                     source_indices = (source_indices + 1) % seqlens_in_batch_cpu[i]
@@ -382,16 +414,6 @@ def preprocess_thd_engine(
                     position_ids_rmpad[destination_start:destination_end] = torch.arange(
                         source_start, source_end, dtype=torch.long, device=input_ids.device
                     )
-                continue
-
-            if cp_size <= 1:
-                seqlen = seqlens_in_batch_cpu[i]
-                start_idx = cu_seqlens_padded_cpu[i]
-                input_ids_rmpad[start_idx : start_idx + seqlen] = input_ids[i]
-                # Build position_ids: 0, 1, 2, ..., seqlen-1 for this sequence
-                position_ids_rmpad[start_idx : start_idx + seqlen] = torch.arange(
-                    seqlen, dtype=torch.long, device=input_ids.device
-                )
                 continue
 
             seqlen_padded_i = seqlens_in_batch_padded_cpu[i]

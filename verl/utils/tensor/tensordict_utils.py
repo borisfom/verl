@@ -176,6 +176,29 @@ def nested_tensor_from_tensor_list(tensors: list[torch.Tensor], ragged_idx: int 
     return nested_tensor
 
 
+def _index_select_nested_tensor(tensor: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """Select jagged rows without indexing the nested tensor one row at a time.
+
+    Indexing a CUDA jagged tensor by row can read its offsets back to the host for
+    every row. Copy the small offsets vector once, then slice the flat values
+    tensor so selection only launches the value copies needed for the result.
+    """
+    offsets = tensor.offsets().tolist()
+    selected_indices = indices.tolist()
+    batch_size = len(offsets) - 1
+    ragged_idx = getattr(tensor, "_ragged_idx", tensor.dim() - 1)
+    cat_dim = ragged_idx - 1
+    values = tensor.values()
+    selected_values = []
+    for index in selected_indices:
+        if index < 0:
+            index += batch_size
+        if index < 0 or index >= batch_size:
+            raise IndexError(f"index {index} is out of bounds for dimension 0 with size {batch_size}")
+        selected_values.append(values.narrow(cat_dim, offsets[index], offsets[index + 1] - offsets[index]))
+    return nested_tensor_from_tensor_list(selected_values, ragged_idx=ragged_idx)
+
+
 def concat_nested_tensors(tensors: list[torch.Tensor]) -> torch.Tensor:
     """Concatenate multiple nested tensors along the batch dimension.
 
@@ -465,11 +488,7 @@ def index_select_tensor_dict(batch: TensorDict, indices: torch.Tensor | list[int
             if isinstance(tensor, torch.Tensor) and not tensor.is_nested:
                 data_dict[key] = tensor[indices]
             elif isinstance(tensor, torch.Tensor) and tensor.is_nested:
-                tensor_lst = tensor.unbind()  # for performance
-                selected_tensors = [tensor_lst[idx] for idx in indices]
-                data_dict[key] = nested_tensor_from_tensor_list(
-                    selected_tensors, ragged_idx=getattr(tensor, "_ragged_idx", tensor.dim() - 1)
-                )
+                data_dict[key] = _index_select_nested_tensor(tensor, indices)
             else:
                 # This handles NonTensorStack (indexable by batch dim) and NonTensorData (scalar metadata).
                 if tensor.shape:
