@@ -24,6 +24,7 @@ list. Imports *only* from ``verl.workers.rollout.vllm.utils`` (deps
 stubbed) to prove the receiver is decoupled from ``megatron_peft_utils``.
 """
 
+import contextlib
 import importlib.util
 import sys
 import types

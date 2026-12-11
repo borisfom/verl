@@ -533,6 +533,8 @@ class vLLMColocateWorkerExtension:
                 param_updates = rank_local_bake.apply(self.model_runner.model, plan, param_updates)
             if param_updates:
                 models = list(self._iter_all_models())
+                from verl.workers.rollout.vllm.utils.nccl_m2n_weight_loader import use_local_tp_weight_loaders
+
                 # TP-local tensors must not be sliced again by vLLM's normal loaders.
                 load_context = use_local_tp_weight_loaders(iter(models)) if weights_are_tp_sharded else nullcontext()
                 with load_context:
