@@ -41,6 +41,10 @@ from verl.workers.config import HFModelConfig, RolloutConfig
 
 logger = logging.getLogger(__file__)
 
+# Max number of concurrent calls to the methods of Rollout,
+# excluding calls to generate method.
+CONTROL_METHOD_CONCURRENCY = 16
+
 # Shared by every replica this process creates, and fresh per run, so a cache entry left in an
 # external KV store by an earlier run never matches even when it reaches the same global step.
 _PREFIX_CACHE_NAMESPACE = uuid.uuid4().hex
@@ -357,6 +361,16 @@ class RolloutReplica(ABC):
     def server_handle(self) -> ActorHandle:
         """Get rollout server handle for Token-in-token-out generation."""
         return self._server_handle
+
+    @property
+    def max_concurrency(self) -> int:
+        # 1000 is Ray's default max_concurrency for async execution.
+        # Add some margin to account for control method call.
+        # TODO: The vLLMReplica subclass uses separate concurrency groups for
+        # control and generate methods to avoid deadlocks, and so does not use
+        # this method. Other rollout replica subclasses should migrate to
+        # vLLMReplica's approach.
+        return max(1000, self.config.max_num_seqs + CONTROL_METHOD_CONCURRENCY)
 
     def get_request_server_endpoints(self) -> list[tuple[str, ActorHandle]]:
         """Return the entries that can accept complete generation requests."""

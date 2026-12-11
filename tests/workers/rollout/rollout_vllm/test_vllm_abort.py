@@ -25,6 +25,38 @@ import os
 import time
 from uuid import uuid4
 
+import pytest
+
+
+def test_abort_all_requests_propagates_pause_failure():
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+    from types import SimpleNamespace
+
+    async def fail_pause_generation(**_kwargs):
+        raise RuntimeError("pause failed")
+
+    async def main():
+        # Built via __new__ (bypassing __init__), so every attribute the control-method
+        # wrapper and abort_all_requests read must be set explicitly. Capture
+        # _default_asyncio_loop from inside the running loop so the wrapper takes the
+        # in-loop fast path, and pin node_rank=0 so the rank guard doesn't early-return.
+        server = vLLMHttpServer.__new__(vLLMHttpServer)
+        server._default_asyncio_loop = asyncio.get_running_loop()
+        server.node_rank = 0
+        server.config = SimpleNamespace(external_kv_cache_invalidation="reset")
+        server.engine = SimpleNamespace(
+            output_processor=SimpleNamespace(request_states={}),
+            pause_generation=fail_pause_generation,
+        )
+        server._submission_paused = False
+        server._admitting = 0
+        server._resume_event = asyncio.Event()
+        server._resume_event.set()
+        with pytest.raises(RuntimeError, match="pause failed"):
+            await server.abort_all_requests()
+
+    asyncio.run(main())
+
 
 def test_vllm_abort():
     # ==================== Configuration ====================

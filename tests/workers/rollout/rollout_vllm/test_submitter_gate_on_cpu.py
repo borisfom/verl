@@ -110,6 +110,7 @@ class _FakeEngine:
 
 def _make_server(node_rank: int = 0, cls=vllm_async_server.vLLMHttpServer):
     server = object.__new__(cls)
+    server._default_asyncio_loop = asyncio.get_running_loop()
     server.config = RolloutConfig(name="vllm")
     server.node_rank = node_rank
     server.global_steps = 7
