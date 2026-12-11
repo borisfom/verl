@@ -37,7 +37,9 @@ except ImportError:
     _HAS_PROCESS_MTP_LOSS = False
     _PROCESS_MTP_LOSS_PARAMS = set()
 
-_ROLL_TENSOR_HAS_FILL_VALUE = "fill_value" in signature(roll_tensor).parameters
+_ROLL_TENSOR_PARAMS = set(signature(roll_tensor).parameters)
+_ROLL_TENSOR_HAS_FILL_VALUE = "fill_value" in _ROLL_TENSOR_PARAMS
+_ROLL_TENSOR_HAS_CP_LAYOUT = "cp_layout" in _ROLL_TENSOR_PARAMS
 _MTP_LOSS_NORMALIZATION_FACTOR_ATTR = "_verl_mtp_loss_normalization_factor"
 
 try:
@@ -445,6 +447,8 @@ def _patched_get_embeddings_for_detach(
     from megatron.core.utils import make_viewless_tensor
 
     cp_group = _resolve_cp_group(self, packed_seq_params)
+    cp_layout = getattr(getattr(self, "config", None), "attention_cp_layout", "zigzag")
+    cp_layout_kwargs = {"cp_layout": cp_layout} if _ROLL_TENSOR_HAS_CP_LAYOUT else {}
 
     # Calc logits for the current Multi-Token Prediction (MTP) layers.
     input_ids, _ = roll_tensor(
@@ -453,6 +457,7 @@ def _patched_get_embeddings_for_detach(
         dims=-1,
         cp_group=cp_group,
         packed_seq_params=packed_seq_params,
+        **cp_layout_kwargs,
     )
     position_ids, _ = roll_tensor(
         position_ids,
@@ -460,17 +465,33 @@ def _patched_get_embeddings_for_detach(
         dims=-1,
         cp_group=cp_group,
         packed_seq_params=packed_seq_params,
+        **cp_layout_kwargs,
     )
     if padding_mask is not None:
-        roll_kwargs = {"fill_value": True} if _ROLL_TENSOR_HAS_FILL_VALUE else {}
-        padding_mask, _ = roll_tensor(
-            padding_mask,
-            shifts=-1,
-            dims=-1,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-            **roll_kwargs,
-        )
+        if _ROLL_TENSOR_HAS_CP_LAYOUT and cp_layout != "contiguous":
+            # Megatron-Core >= 0.20 honors fill_value only with cp_layout="contiguous".
+            # Roll validity (~padding_mask) so zero-filled ends become True padding,
+            # matching MultiTokenPredictionLayer._get_embeddings.
+            valid_mask, _ = roll_tensor(
+                ~padding_mask,
+                shifts=-1,
+                dims=-1,
+                cp_group=cp_group,
+                packed_seq_params=packed_seq_params,
+                **cp_layout_kwargs,
+            )
+            padding_mask = ~valid_mask
+        else:
+            roll_kwargs = {"fill_value": True} if _ROLL_TENSOR_HAS_FILL_VALUE else {}
+            padding_mask, _ = roll_tensor(
+                padding_mask,
+                shifts=-1,
+                dims=-1,
+                cp_group=cp_group,
+                packed_seq_params=packed_seq_params,
+                **cp_layout_kwargs,
+                **roll_kwargs,
+            )
 
     # embedding computation - you can modify this part
     decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)

@@ -375,9 +375,17 @@ def _group_fake_quant_weights(
 def _patch_te_grouped_weight_fake_quant() -> None:
     """Batch verl's stateless expert-weight QDQ backends inside TE grouped linears."""
     try:
+        from modelopt.torch.quantization.plugins import transformer_engine as modelopt_te
         from modelopt.torch.quantization.plugins.transformer_engine import _QuantTEGroupedLinear
     except ImportError:
         return
+
+    try:
+        from transformer_engine.pytorch.module.grouped_linear import GroupedLinearFwdArgs
+    except ImportError:
+        GroupedLinearFwdArgs = None
+
+    assert_te_fp8_enabled = getattr(modelopt_te, "_assert_te_fp8_enabled", None)
 
     original = _QuantTEGroupedLinear.__dict__.get("_quantized_linear_fn")
     original_fn = getattr(original, "__func__", original)
@@ -387,6 +395,52 @@ def _patch_te_grouped_weight_fake_quant() -> None:
     def grouped_quantized_linear_fn(package, func_name, module, *args):
         quantizers = module.weight_quantizer
         num_gemms = module.num_gemms
+
+        # TE >= 2.22 passes `(inp, fwd_args: GroupedLinearFwdArgs, *weights, *biases)`
+        # (with a leading `None` ctx on the no-grad forward path) and omits biases
+        # when `use_bias=False`, breaking ModelOpt <= 0.48's `len(args) - 2 * num_gemms`.
+        fwd_args_pos = None
+        if GroupedLinearFwdArgs is not None:
+            for idx, arg in enumerate(args):
+                if isinstance(arg, GroupedLinearFwdArgs):
+                    fwd_args_pos = idx
+                    break
+
+        if fwd_args_pos is not None:
+            if assert_te_fp8_enabled is not None:
+                assert_te_fp8_enabled()
+            inp_pos = fwd_args_pos - 1
+            fwd_args = args[fwd_args_pos]
+            weights_start = fwd_args_pos + 1
+            num_weight_args = 1 if getattr(fwd_args, "single_grouped_weight", False) else num_gemms
+            weights = tuple(args[weights_start : weights_start + num_weight_args])
+
+            new_args = list(args)
+            new_args[inp_pos] = module.input_quantizer(args[inp_pos])
+
+            can_batch_weights = (
+                isinstance(quantizers, GroupedQuantizer)
+                and len(quantizers) == num_gemms
+                and _grouped_weight_quantizers_are_compatible(quantizers)
+                and len(weights) == num_gemms
+                and len({(weight.shape, weight.dtype, weight.device) for weight in weights}) == 1
+            )
+            if can_batch_weights:
+                quantized_weights = _group_fake_quant_weights(weights, quantizers)
+            else:
+                grouped = isinstance(quantizers, GroupedQuantizer)
+                quantized_weights = tuple(
+                    (quantizers[gemm_idx] if grouped else quantizers)(weight)
+                    for gemm_idx, weight in enumerate(weights)
+                )
+            for gemm_idx, quantized_weight in enumerate(quantized_weights):
+                new_args[weights_start + gemm_idx] = quantized_weight
+
+            output = getattr(package, func_name)(*new_args)
+            if isinstance(output, tuple):
+                return (module.output_quantizer(output[0]), *output[1:])
+            return module.output_quantizer(output)
+
         if (
             not isinstance(quantizers, GroupedQuantizer)
             or len(quantizers) != num_gemms

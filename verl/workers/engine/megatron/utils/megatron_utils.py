@@ -16,12 +16,14 @@
 # limitations under the License.
 """Pretrain utilities."""
 
+import importlib
 import inspect
 import logging
 import os
 from dataclasses import dataclass
 from typing import Any
 
+import megatron.core
 import torch
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel as DDP
@@ -32,6 +34,7 @@ from megatron.core.transformer import MLATransformerConfig, TransformerConfig
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 from megatron.core.utils import get_attr_wrapped_model
+from packaging import version
 from transformers import PretrainedConfig
 
 from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device, is_device_available
@@ -237,6 +240,50 @@ class McoreModuleWrapperConfig:
     use_megatron_fsdp: bool = False
 
 
+def _patch_qwen3_vl_vision_attention_backend() -> None:
+    """Propagate attention_backend into Qwen3-VL vision configs for Megatron-Core >= 0.20.
+
+    Megatron-Core >= 0.20 invokes ``set_attention_backend`` in both ``VisionModule``
+    and ``LanguageModule`` and asserts that process-wide ``NVTE_*_ATTN`` env vars
+    agree across every module constructed in the same process. Megatron-Bridge's
+    ``get_vision_model_config`` builds a fresh ``Qwen3VLTransformerConfig`` with
+    default ``attention_backend=auto`` without copying ``attention_backend`` or
+    ``flash_attention_version`` from ``megatron_config``, conflicting with verl's
+    ``attention_backend='flash'`` language config.
+    """
+    try:
+        from megatron.bridge.models.qwen_vl.modelling_qwen3_vl import transformer_config as qwen3_vl_tc
+    except ImportError:
+        return
+
+    orig = getattr(qwen3_vl_tc, "get_vision_model_config", None)
+    if orig is None or getattr(orig, "_verl_attention_backend_patched", False):
+        return
+
+    def _wrapped_get_vision_model_config(hf_config, megatron_config=None):
+        config = orig(hf_config, megatron_config=megatron_config)
+        if megatron_config is not None:
+            if hasattr(megatron_config, "attention_backend"):
+                config.attention_backend = megatron_config.attention_backend
+            if hasattr(megatron_config, "flash_attention_version"):
+                config.flash_attention_version = megatron_config.flash_attention_version
+        return config
+
+    _wrapped_get_vision_model_config._verl_attention_backend_patched = True
+    qwen3_vl_tc.get_vision_model_config = _wrapped_get_vision_model_config
+
+    for mod_name in (
+        "megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model",
+        "megatron.bridge.models.qwen_vl.qwen35_vl_provider",
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        if getattr(mod, "get_vision_model_config", None) is orig:
+            mod.get_vision_model_config = _wrapped_get_vision_model_config
+
+
 def make_megatron_module(
     wrap_config: McoreModuleWrapperConfig,
     hf_config: PretrainedConfig,
@@ -353,6 +400,8 @@ def make_megatron_module(
             ddp_config = DistributedDataParallelConfig(**ddp_config_dict)
             ddp_config.finalize()
 
+    _patch_qwen3_vl_vision_attention_backend()
+
     # Now call provide_distributed_model with all hooks registered
     # Hooks will be applied automatically before DDP wrapping
     model = provider.provide_distributed_model(
@@ -385,8 +434,20 @@ def make_megatron_module(
     return model, tf_config
 
 
+# MCore 0.20 changes FullyShardedDataParallel from a class to a factory.
+# Use the concrete V1/V2 classes for isinstance checks.
+_MCORE_GE_0_20 = version.parse(megatron.core.__version__).release[:2] >= (0, 20)
+
 try:
-    from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel as _MegatronFSDP
+    if _MCORE_GE_0_20:
+        from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
+            FullyShardedDataParallelV1,
+            FullyShardedDataParallelV2,
+        )
+
+        _MegatronFSDP = FullyShardedDataParallelV1 | FullyShardedDataParallelV2
+    else:
+        from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel as _MegatronFSDP
     from megatron.core.distributed.fsdp.src.megatron_fsdp.megatron_fsdp import MegatronFSDP
 
     ALL_MODULE_WRAPPER_CLASSNAMES = (DDP, Float16Module, _MegatronFSDP, MegatronFSDP)
@@ -1098,7 +1159,15 @@ def register_megatron_training_hooks(model: list[torch.nn.Module], optimizer):
     from megatron.core.utils import get_model_config
 
     try:
-        from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel as megatron_FSDP
+        if _MCORE_GE_0_20:
+            from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
+                FullyShardedDataParallelV1,
+                FullyShardedDataParallelV2,
+            )
+
+            megatron_FSDP = FullyShardedDataParallelV1 | FullyShardedDataParallelV2
+        else:
+            from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel as megatron_FSDP
     except ImportError:
         megatron_FSDP = DDP
 
