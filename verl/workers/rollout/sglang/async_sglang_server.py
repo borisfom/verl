@@ -652,6 +652,10 @@ class SGLangHttpServer:
             caller_stops = sampling_params.get("stop_token_ids") or ()
             sampling_params["stop_token_ids"] = list(dict.fromkeys((*caller_stops, *self._default_stop_token_ids)))
 
+        # Teacher requests share vLLM's output-text option. This adapter returns
+        # token IDs and logprobs; SGLang does not accept it as a sampling field.
+        sampling_params.pop("detokenize", None)
+
         return_logprob = sampling_params.pop("logprobs", False)
         topk_log_probs = sampling_params.pop("topk_log_probs", 0)
         # vLLM-style "prompt_logprobs=K" from the distillation teacher: request
