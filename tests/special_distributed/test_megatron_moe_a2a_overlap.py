@@ -23,6 +23,7 @@ Launch (2 GPUs): ``pytest -svv tests/special_distributed/test_megatron_moe_a2a_o
 """
 
 import os
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -34,8 +35,8 @@ from verl import DataProto  # noqa: E402
 from verl.trainer.config import CheckpointConfig  # noqa: E402
 from verl.utils.tensor import tensordict_utils as tu  # noqa: E402
 from verl.utils.tensor.model import compute_position_id_with_mask, create_random_mask  # noqa: E402
-from verl.workers.config import HFModelConfig, McoreEngineConfig, McoreOptimizerConfig  # noqa: E402
 from verl.utils.tensor.padding import left_right_2_no_padding  # noqa: E402
+from verl.workers.config import HFModelConfig, McoreEngineConfig, McoreOptimizerConfig  # noqa: E402
 
 _WORLD_SIZE = 2  # EP=2 x DP=2 (TP=PP=CP=1)
 _VOCAB_SIZE = 512
