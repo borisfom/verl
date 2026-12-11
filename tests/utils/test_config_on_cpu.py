@@ -20,8 +20,8 @@ import pytest
 from omegaconf import OmegaConf
 
 from verl.base_config import BaseConfig
-from verl.utils import omega_conf_to_dataclass
 from verl.trainer.utils.config import _validate_weight_sync_cuda_graph
+from verl.utils import omega_conf_to_dataclass
 
 
 @dataclass
@@ -113,6 +113,7 @@ def test_weight_sync_cuda_graph_accepts_address_stable_configs(param_offload, en
     checkpoint_engine_config = {"enable_weight_sync_cuda_graph": enable_cuda_graph}
 
     _validate_weight_sync_cuda_graph(actor_config, checkpoint_engine_config)
+
 
 if __name__ == "__main__":
     unittest.main()
