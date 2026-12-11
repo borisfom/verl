@@ -20,11 +20,16 @@ log_softmax(x).gather(idx) as x.gather(idx) - logsumexp(x, keepdim=True),
 streamed in chunks along the (B*T) dimension.
 
 These tests verify:
-  1. Forward output matches torch.log_softmax(...).gather(...) exactly within
-     numerical precision (fp32 max diff ~1.9e-6 due to PyTorch's fused log_softmax
-     kernel vs explicit logsumexp; bf16/fp16 max diff = 0).
+  1. Forward output matches torch.log_softmax(...).gather(...) to within a few
+     ulp, because PyTorch's fused log_softmax kernel and an explicit logsumexp
+     reduce the same V values in a different order. How far apart they land is a
+     property of the host CPU rather than of this code (fp32 max diff ~1.9e-6 on
+     x86, ~5.7e-6 on Grace/aarch64), so it is checked with
+     torch.testing.assert_close instead of a fixed atol. On GPU the fused kernel
+     upcasts to fp32; bf16/fp16 outputs were recorded as identical there.
   2. Result is independent of chunk_size (only memory/perf knob, never numerics).
-  3. Backward gradients match the reference within autograd precision (~2.4e-7).
+  3. Backward gradients match the reference within autograd precision (~2.4e-7
+     measured on x86; the bound asserted is 1e-5).
 
 All tests run on CPU and complete in seconds.
 """
@@ -48,17 +53,18 @@ def _reference_topk_log_probs(logits: torch.Tensor, topk_ids: torch.Tensor) -> t
 
 
 @pytest.mark.parametrize(
-    "B,T,V,K,dtype,atol",
+    "B,T,V,K,dtype",
     [
-        # Small case: tight tolerance to verify correctness, not numerics.
-        (2, 16, 128, 4, torch.float32, 5e-6),
+        # Small vocab: the reduction is short, so the two orders nearly agree.
+        (2, 16, 128, 4, torch.float32),
         # Realistic vocab (Qwen-class V=152064) at modest seq.
-        (2, 32, 152064, 8, torch.float32, 5e-6),
-        # Larger top-K (OPD often uses K=64).
-        (2, 32, 152064, 64, torch.float32, 5e-6),
+        (2, 32, 152064, 8, torch.float32),
+        # Larger top-K (OPD often uses K=64). Samples 8x more elements than the
+        # case above, so this is the most sensitive of the three.
+        (2, 32, 152064, 64, torch.float32),
     ],
 )
-def test_numerical_equivalence(B, T, V, K, dtype, atol):
+def test_numerical_equivalence(B, T, V, K, dtype):
     """chunked output matches torch.log_softmax(...).gather(...) within tolerance.
 
     Tests fp32 only on CPU. bf16/fp16 are tested separately on GPU
@@ -74,10 +80,8 @@ def test_numerical_equivalence(B, T, V, K, dtype, atol):
     ref = _reference_topk_log_probs(logits, topk_ids)
     out = _chunked_topk_log_probs(logits, topk_ids, chunk_size=4096)
 
-    max_diff = (ref - out).abs().max().item()
-    assert max_diff <= atol, (
-        f"Numerical mismatch for B={B}, T={T}, V={V}, K={K}, dtype={dtype}: "
-        f"max |ref - out| = {max_diff:.2e} > atol = {atol:.0e}"
+    torch.testing.assert_close(
+        out, ref, msg=lambda m: f"B={B}, T={T}, V={V}, K={K}, dtype={dtype}: {m}"
     )
 
 
@@ -137,7 +141,7 @@ def test_gradient_correctness():
     out = _chunked_topk_log_probs(logits2, topk_ids, chunk_size=4)
 
     # Forward equivalence (sanity).
-    assert (ref - out).abs().max().item() <= 5e-6
+    torch.testing.assert_close(out, ref)
 
     # Backward equivalence: scalar loss = sum.
     ref.sum().backward()
@@ -157,7 +161,7 @@ def test_handles_small_chunk_size():
     ref = _reference_topk_log_probs(logits, topk_ids)
     out = _chunked_topk_log_probs(logits, topk_ids, chunk_size=1)
 
-    assert (ref - out).abs().max().item() <= 5e-6
+    torch.testing.assert_close(out, ref)
 
 
 def test_empty_input():

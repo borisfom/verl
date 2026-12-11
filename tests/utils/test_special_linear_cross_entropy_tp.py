@@ -109,9 +109,9 @@ class TorchEntropyTP(torch.autograd.Function):
 
         logits = torch.matmul(hidden.to(torch.float32), weight.to(torch.float32).T)  # [num_tokens, vocab_size]
         logits /= temperature
-        whole_logits_list = [torch.empty_like(logits) for _ in range(dist.get_world_size(dist_process_group))]
-        dist.all_gather(whole_logits_list, logits, group=dist_process_group)
-        whole_logits = torch.cat(whole_logits_list, dim=-1)
+        whole_logits_ref = [torch.empty_like(logits) for _ in range(dist.get_world_size(dist_process_group))]
+        dist.all_gather(whole_logits_ref, logits.contiguous(), group=dist_process_group)
+        whole_logits = torch.cat(whole_logits_ref, dim=-1)
 
         pd = torch.nn.functional.softmax(whole_logits, dim=-1)
         entropy_a = torch.logsumexp(whole_logits, dim=-1)  # [num_tokens]
