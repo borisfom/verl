@@ -62,6 +62,29 @@ def _nested_tensor(rows: list[torch.Tensor]) -> torch.Tensor:
     return torch.nested.as_nested_tensor(rows, layout=torch.jagged)
 
 
+@pytest.mark.parametrize("cp_layout", ["zigzag", "contiguous"])
+def test_preprocess_thd_engine_bulk_packs_multiple_rows_without_cp(monkeypatch, cp_layout):
+    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=4, cp_size=1)
+    input_ids = _nested_tensor(
+        [
+            torch.tensor([10, 11, 12], dtype=torch.long),
+            torch.tensor([20, 21, 22, 23, 24], dtype=torch.long),
+        ]
+    )
+
+    packed, packed_seq_params, positions = mcore_util.preprocess_thd_engine(input_ids, cp_layout=cp_layout)
+
+    assert packed_seq_params.cu_seqlens_q_padded.tolist() == [0, 4, 12]
+    torch.testing.assert_close(
+        packed[0],
+        torch.tensor([10, 11, 12, 0, 20, 21, 22, 23, 24, 0, 0, 0], dtype=torch.long),
+    )
+    torch.testing.assert_close(
+        positions[0],
+        torch.tensor([0, 1, 2, 0, 0, 1, 2, 3, 4, 0, 0, 0], dtype=torch.long),
+    )
+
+
 def test_preprocess_thd_engine_rounds_packed_length_to_bucket_without_cp(monkeypatch):
     mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=1, cp_size=1)
     input_ids = _nested_tensor([torch.arange(513)])
@@ -238,6 +261,29 @@ def test_preprocess_thd_engine_contiguous_rolls_each_sequence_independently(monk
     )
 
     torch.testing.assert_close(local_labels[0], torch.tensor([2, 3, 4, 1], dtype=torch.long))
+
+
+@pytest.mark.parametrize("tp_size", [1, 4])
+def test_preprocess_thd_engine_contiguous_rolls_labels_without_cp(monkeypatch, tp_size):
+    # DeepSeek-V4 (dsv4_hybrid) packs with the contiguous layout; with CP=1 the labels must still
+    # be shifted by one token within each sequence.
+    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=tp_size, cp_size=1)
+    labels = _nested_tensor(
+        [
+            torch.tensor([1, 2, 3, 4], dtype=torch.long),
+            torch.tensor([5, 6, 7, 8], dtype=torch.long),
+        ]
+    )
+
+    local_labels, packed_seq_params, _ = mcore_util.preprocess_thd_engine(
+        labels,
+        need_roll=True,
+        cp_layout="contiguous",
+    )
+
+    starts = packed_seq_params.cu_seqlens_q_padded.tolist()[:-1]
+    torch.testing.assert_close(local_labels[0][starts[0] : starts[0] + 4], torch.tensor([2, 3, 4, 1]))
+    torch.testing.assert_close(local_labels[0][starts[1] : starts[1] + 4], torch.tensor([6, 7, 8, 5]))
 
 
 def test_postprocess_thd_engine_contiguous_inverts_global_intervals(monkeypatch):

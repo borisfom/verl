@@ -128,6 +128,20 @@ def test_index_select_tensor_dict():
     tu.assert_tensordict_eq(selected_data, target_select_data)
 
 
+def test_index_select_tensor_dict_preserves_reordered_duplicate_and_negative_jagged_rows():
+    rows = [torch.arange(length) + 10 * index for index, length in enumerate([2, 4, 3])]
+    data = tu.get_tensordict({"input_ids": tu.nested_tensor_from_tensor_list(rows)})
+
+    selected = tu.index_select_tensor_dict(data, torch.tensor([2, 0, 2, -1]))["input_ids"]
+
+    expected_rows = [rows[2], rows[0], rows[2], rows[2]]
+    expected = tu.nested_tensor_from_tensor_list(expected_rows)
+    assert torch.equal(selected.values(), expected.values())
+    assert torch.equal(selected.offsets(), expected.offsets())
+    padded = tu.get_tensordict({"input_ids": selected}).to_padded_tensor()["input_ids"]
+    assert padded.shape == (4, 3)
+
+
 def test_index_select_tensor_dict_preserves_3d_nested_tensor_layout_with_equal_seq_len():
     position_ids = tu.nested_tensor_from_tensor_list(
         [
