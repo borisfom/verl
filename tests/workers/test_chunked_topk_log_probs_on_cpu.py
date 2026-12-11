@@ -80,9 +80,7 @@ def test_numerical_equivalence(B, T, V, K, dtype):
     ref = _reference_topk_log_probs(logits, topk_ids)
     out = _chunked_topk_log_probs(logits, topk_ids, chunk_size=4096)
 
-    torch.testing.assert_close(
-        out, ref, msg=lambda m: f"B={B}, T={T}, V={V}, K={K}, dtype={dtype}: {m}"
-    )
+    torch.testing.assert_close(out, ref, msg=lambda m: f"B={B}, T={T}, V={V}, K={K}, dtype={dtype}: {m}")
 
 
 @pytest.mark.skipif(not is_device_available(), reason="GPU-only test for low-precision dtypes")
