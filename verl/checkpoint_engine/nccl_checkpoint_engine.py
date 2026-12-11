@@ -144,6 +144,9 @@ class NCCLCheckpointEngine(CheckpointEngine):
         multi_sender (bool): Whether to also admit the source's NVLink-local actor workers into the
             broadcast group as relays, widening the fan-out at the root. Defaults to False, which
             keeps the group at one sender (actor rank 0) plus the rollout workers.
+        empty_cache_on_finalize (bool): Whether ``finalize`` calls ``torch.cuda.empty_cache()`` after freeing
+            the buckets. Defaults to True, which returns the memory to a colocated inference engine. Set False
+            when trainer and rollout run on separate GPUs, so the allocator keeps its cache between syncs.
     """
 
     def __init__(
@@ -154,12 +157,14 @@ class NCCLCheckpointEngine(CheckpointEngine):
         is_master: bool = False,
         rollout_dtype: torch.dtype = torch.bfloat16,
         multi_sender: bool = True,
+        empty_cache_on_finalize: bool = True,
     ) -> None:
         self.bucket_size = bucket_size
         self.group_name = group_name
         self.rebuild_group = rebuild_group
         self.rollout_dtype = rollout_dtype
         self.multi_sender = multi_sender
+        self.empty_cache_on_finalize = empty_cache_on_finalize
 
         # start zeromq server for broadcasting bucket tensor metadata
         self.is_master = is_master
@@ -204,7 +209,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
         self.send_buf = None
         self.recv_buf = None
 
-        torch.cuda.empty_cache()
+        if self.empty_cache_on_finalize:
+            torch.cuda.empty_cache()
 
     @staticmethod
     def _single_sender_ranks(actor_wg_world_size: int) -> list[int]:
