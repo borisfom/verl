@@ -46,7 +46,8 @@ def omega_conf_to_dataclass(config: DictConfig | dict, dataclass_type: Optional[
         )
         from hydra.utils import instantiate
 
-        return instantiate(config, _convert_="partial")
+        # Only allow targets inside the verl package (Hydra execution whitelist, required from Hydra 1.5)
+        return instantiate(config, _convert_="partial", _execution_whitelist_="verl.*")
 
     if not is_dataclass(dataclass_type):
         raise ValueError(f"{dataclass_type} must be a dataclass")
