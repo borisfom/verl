@@ -380,6 +380,7 @@ def fused_forward_model_engine(vision_model: bool = False):
         topk_labels: Tensor | None = None,
         auxiliary_logits_processor=None,
         distillation_only: bool = False,
+        return_schedule_plan: bool = False,
     ):
         pre_process = unwrap_model(model).pre_process
         post_process = unwrap_model(model).post_process
@@ -452,6 +453,30 @@ def fused_forward_model_engine(vision_model: bool = False):
             labels=labels_rmpad,
             **model_kwargs,
         )
+        if return_schedule_plan:
+            # Megatron's combined 1F1B schedule runs the model from this plan. Its post-process node must
+            # return one tensor, so the plan carries only the fused log-probs.
+            plan = unwrap_model(model).build_schedule_plan(
+                **forward_kwargs,
+                output_processor=lambda **kwargs: fused_output_processor(**kwargs).log_probs,
+                output_processor_context=FusedOutputProcessorContext(
+                    temperature=temperature,
+                    impl_backend=get_fused_impl_backend(model),
+                ),
+            )
+
+            def unpack_log_probs(log_probs: Tensor) -> Tensor:
+                return postprocess_thd_engine(
+                    log_probs.unsqueeze(0) if log_probs.dim() == 1 else log_probs,
+                    packed_seq_params,
+                    input_ids,
+                    input_ids.shape[0],
+                    post_process=post_process,
+                    cp_layout=cp_layout,
+                    local_cp_size=local_cp_size,
+                )
+
+            return plan, unpack_log_probs
         if _use_output_processor_hook(model):
             impl_backend = get_fused_impl_backend(model)
             output_orig: CausalLMOutputForPPO = model(
