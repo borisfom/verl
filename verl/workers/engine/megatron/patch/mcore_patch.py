@@ -523,6 +523,7 @@ def apply_patch_megatron_v012_with_torch_v28_v29() -> None:
     ):
         return
 
+    # Imported after the version check: MCore 0.20 removed these modules.
     from megatron.core.dist_checkpointing.strategies.async_utils import _disable_gc
     from megatron.core.dist_checkpointing.strategies.filesystem_async import _process_memory
 

@@ -101,6 +101,7 @@ def test_detached_embeddings_roll_with_dynamic_group(monkeypatch):
 
     monkeypatch.setattr(mtp_patch, "roll_tensor", fake_roll)
     monkeypatch.setattr(mtp_patch, "_ROLL_TENSOR_HAS_FILL_VALUE", True)
+    monkeypatch.setattr(mtp_patch, "_ROLL_TENSOR_HAS_CP_LAYOUT", False)
     layer = SimpleNamespace(cp_group=object(), _get_embeddings_has_padding_mask=True)
     mtp_patch._patched_get_embeddings_for_detach(
         layer,
@@ -117,6 +118,45 @@ def test_detached_embeddings_roll_with_dynamic_group(monkeypatch):
         (dynamic_group, None),
         (dynamic_group, True),
     ]
+
+
+def test_detached_embeddings_roll_respects_cp_layout(monkeypatch):
+    dynamic_group = object()
+    calls = []
+
+    def fake_roll(tensor, *, cp_group, **kwargs):
+        calls.append((cp_group, kwargs.get("cp_layout"), kwargs.get("fill_value"), tensor.clone()))
+        if tensor.dtype == torch.bool:
+            rolled = torch.roll(tensor, shifts=-1, dims=-1)
+            rolled[..., -1] = bool(kwargs.get("fill_value", 0))
+            return rolled, rolled.sum()
+        return tensor, tensor.sum()
+
+    monkeypatch.setattr(mtp_patch, "roll_tensor", fake_roll)
+    monkeypatch.setattr(mtp_patch, "_ROLL_TENSOR_HAS_FILL_VALUE", True)
+    monkeypatch.setattr(mtp_patch, "_ROLL_TENSOR_HAS_CP_LAYOUT", True)
+
+    layer = SimpleNamespace(
+        cp_group=object(),
+        config=SimpleNamespace(attention_cp_layout="zigzag"),
+        _get_embeddings_has_padding_mask=True,
+    )
+    _, _, rolled_padding, _, _ = mtp_patch._patched_get_embeddings_for_detach(
+        layer,
+        input_ids=torch.arange(4).reshape(1, 4),
+        position_ids=torch.arange(4).reshape(1, 4),
+        embedding=lambda input_ids, position_ids: torch.stack([input_ids, position_ids], dim=-1).float(),
+        hidden_states=torch.ones(4, 1, 2),
+        packed_seq_params=SimpleNamespace(cp_group=dynamic_group),
+        padding_mask=torch.zeros(1, 4, dtype=torch.bool),
+    )
+
+    assert [(c[0], c[1], c[2]) for c in calls] == [
+        (dynamic_group, "zigzag", None),
+        (dynamic_group, "zigzag", None),
+        (dynamic_group, "zigzag", None),
+    ]
+    assert rolled_padding.tolist() == [[False, False, False, True]]
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,4 @@
-updated 20260706
+updated 20261006
 
 # The ways verl integrates megatron-core
 There has been 3 ways that verl integrates megatron-core as it training backend:
@@ -6,17 +6,20 @@ There has been 3 ways that verl integrates megatron-core as it training backend:
 2. through [mbridge](https://github.com/ISEEKYAN/mbridge) (deprecated)
 3. through [Megatron-Bridge](https://github.com/NVIDIA-NeMo/Megatron-Bridge) (the default and official way for further development)
 
-There is a configure option of `megatron.use_mbridge` to choose way#1 (false) or way#2 (true), and after the megatron-bridge is integrated we have a new option `megatron.vanilla_mbridge` to choose way#2 (true) or way#3 (false)
+Megatron-Bridge is the supported backend for model construction and Hugging Face
+weight conversion. Keep `megatron.use_mbridge=true`; the selector for the legacy
+mbridge backend has been removed.
 
-Now since we deprecated the way#1, the option `use_mbridge` will be asserted to be true and will be removed after v0.9. Megatron-Bridge is selected by default with `vanilla_mbridge=false`. Setting `vanilla_mbridge=true` selects the deprecated mbridge backend for compatibility.
-
-With the bridge way(#2 or #3), we can directly load and save the megatron model weight through HuggingFace format, and we can use any megatron version >= 0.13 to adopt new megatron optimization feature as handy as possible by directly add overrided megatron configs such as `+actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method=uniform`.
+Megatron-Bridge loads and saves Megatron model weights in Hugging Face format.
+Use matching versions of Megatron-Core, Megatron-Bridge, and TransformerEngine.
+Megatron configuration overrides remain available, for example
+`+actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method=uniform`.
 
 # How to support new models
 1. Make sure the model is supported by your inference engine (vLLM or SGLang or TensorRT-LLM) with correct version.
 2. Make sure the model is supported by the bridge
    - If it is a model of new architecture, open an issue to `megatron-bridge` or contribute your implementation to `megatron-bridge`. Be cautious to have a matched version of `Megatron` and `TransformerEngine`
-   - If it is a private model, implement your private model with `mbridge` or `megatron-bridge`(prefered).
+   - If it is a private model, implement your private model with `megatron-bridge`.
 
 3. Now the model is supported, just change the model path of your scripts and run the scritps.
 

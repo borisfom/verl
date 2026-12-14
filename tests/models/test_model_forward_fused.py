@@ -226,6 +226,8 @@ def test_megatron_bridge_wrapper_chain_reaches_native_hook(monkeypatch):
         mtp_num_layers=0,
         use_mup=False,
         sequence_parallel=False,
+        cuda_graph_impl="none",
+        freeze_base_model_for_mtp=False,
     )
     model.share_embeddings_and_output_weights = False
     model.mtp_process = False

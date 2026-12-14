@@ -142,12 +142,22 @@ def test_mtp_roll_and_backward_use_each_microbatch_cp_group():
     local_ids, packed, position_ids = preprocess_thd_engine(input_ids, local_cp_size=cp_size)
     expected_labels, _ = roll_tensor(local_ids, cp_group=packed.cp_group, packed_seq_params=packed)
     padding_mask = torch.zeros_like(local_ids, dtype=torch.bool)
-    expected_padding, _ = roll_tensor(
-        padding_mask,
-        cp_group=packed.cp_group,
-        packed_seq_params=packed,
-        fill_value=True,
-    )
+    roll_params = signature(roll_tensor).parameters
+    if "cp_layout" in roll_params:
+        expected_valid, _ = roll_tensor(
+            ~padding_mask,
+            cp_group=packed.cp_group,
+            packed_seq_params=packed,
+        )
+        expected_padding = ~expected_valid
+    else:
+        roll_kwargs = {"fill_value": True} if "fill_value" in roll_params else {}
+        expected_padding, _ = roll_tensor(
+            padding_mask,
+            cp_group=packed.cp_group,
+            packed_seq_params=packed,
+            **roll_kwargs,
+        )
 
     layer = SimpleNamespace(cp_group=parallel_state.get_context_parallel_group(), _get_embeddings_has_padding_mask=True)
     rolled_ids, _, rolled_padding, _, _ = _patched_get_embeddings_for_detach(
@@ -190,6 +200,7 @@ def test_mtp_roll_and_backward_use_each_microbatch_cp_group():
             cross_entropy_loss_fusion=False,
             cross_entropy_fusion_impl="native",
             use_mup=False,
+            attention_cp_layout="zigzag",
         ),
     )
     output = _megatron_gptmodel_postprocess(
