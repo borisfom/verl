@@ -316,6 +316,10 @@ checkpoint_engine:
   # when using Tensor Parallelism (TP) >= 8.
   update_weights_bucket_megabytes: 2048
 
+  # Capture and replay CUDA IPC weight export, collectives, and bucket packing.
+  # Keep disabled when trainer parameter addresses can change (for example, parameter offload).
+  enable_weight_sync_cuda_graph: False
+
   # Additional keyword arguments to pass to the checkpoint engine constructor
   engine_kwargs: {}
 
